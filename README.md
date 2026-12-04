@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
 # laravel\-rust\-user\-secrets
 
-Encrypted per\-user BYOK secret vault for Laravel for Rust: byte\-exact AES\-256\-GCM \+ HKDF\-SHA256 envelopes compatible with ZTS/Better Auth, safe `last4` summaries, `APP_KEY` fallback, and zero\-downtime key rotation\.
+Encrypted per\-user BYOK secret vault for Laravel for Rust: byte\-exact AES\-256\-GCM \+ HKDF\-SHA256 envelopes compatible with ZTS/Better Auth, safe last4 summaries, APP\_KEY fallback, and zero\-downtime key rotation\.
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
