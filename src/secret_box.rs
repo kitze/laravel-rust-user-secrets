@@ -358,6 +358,9 @@ struct ParsedEnvelope {
     ciphertext: Vec<u8>,
 }
 
+const ENCODED_IV_LEN: usize = 16;
+const ENCODED_TAG_LEN: usize = 22;
+
 fn parse_envelope(sealed: &str) -> Result<ParsedEnvelope, SecretBoxError> {
     let mut parts = sealed.split('.');
     let version = parts.next();
@@ -378,6 +381,19 @@ fn parse_envelope(sealed: &str) -> Result<ParsedEnvelope, SecretBoxError> {
         return Err(SecretBoxError::Format(
             "envelope segments must not be empty".into(),
         ));
+    }
+
+    // Validate exact base64url lengths of fixed-size IV (12 B -> 16 chars) and tag (16 B -> 22 chars)
+    // before allocating or decoding attacker-supplied segments.
+    if iv_b64.len() != ENCODED_IV_LEN {
+        return Err(SecretBoxError::Format(format!(
+            "IV must be {IV_BYTES} bytes"
+        )));
+    }
+    if tag_b64.len() != ENCODED_TAG_LEN {
+        return Err(SecretBoxError::Format(format!(
+            "auth tag must be {TAG_BYTES} bytes"
+        )));
     }
 
     let iv_vec = URL_SAFE_NO_PAD
@@ -432,7 +448,14 @@ fn open_with_key(key: &[u8; KEY_BYTES], envelope: &ParsedEnvelope) -> Option<Zer
         .decrypt_inout_detached(&nonce, b"", buffer.as_mut_slice().into(), &tag)
         .ok()?;
 
-    String::from_utf8(buffer.to_vec()).ok().map(Zeroizing::new)
+    let bytes = std::mem::take(&mut *buffer);
+    match String::from_utf8(bytes) {
+        Ok(s) => Some(Zeroizing::new(s)),
+        Err(err) => {
+            let _ = Zeroizing::new(err.into_bytes());
+            None
+        }
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ pub const AI_PROVIDER_KIND_PREFIX: &str = "ai-provider:";
 const MAX_USER_ID_BYTES: usize = 128;
 const MAX_KIND_BYTES: usize = 128;
 const MAX_SECRET_BYTES: usize = 16 * 1024;
+const ROTATION_BATCH_SIZE: i64 = 500;
 
 /// Builds the canonical ZTS `UserSecret.kind` for an AI provider (e.g. `"ai-provider:openai"`).
 #[must_use]
@@ -116,7 +117,12 @@ impl UserSecretsStore {
             .secret_box
             .encrypt(plaintext)
             .map_err(UserSecretError::from)?;
-        let last4 = compute_last4(plaintext);
+        // Never leak full plaintext into the unencrypted `last4` summary column for <=4-char secrets.
+        let last4 = if plaintext.chars().take(5).count() <= 4 {
+            String::new()
+        } else {
+            compute_last4(plaintext)
+        };
         let now = laravel::now().timestamp();
 
         db::query!(
@@ -169,12 +175,35 @@ impl UserSecretsStore {
                 .map_err(UserSecretError::from)?;
             let now = laravel::now().timestamp();
             let row_id = row.id;
-            let _ = db::query!(
-                "UPDATE user_secrets SET ciphertext = {reencrypted}, updated_at = {now} WHERE id = {row_id}"
+            let old_ciphertext = &row.ciphertext;
+            // Optimistic CAS prevents overwriting a concurrent `upsert` with stale plaintext.
+            match db::query!(
+                "UPDATE user_secrets
+                 SET ciphertext = {reencrypted}, updated_at = {now}
+                 WHERE id = {row_id} AND ciphertext = {old_ciphertext}"
             )
             .update()
-            .await;
-            tracing::info!(user_id, kind, "Auto-rotated user secret to primary key");
+            .await
+            {
+                Ok(updated) if updated > 0 => {
+                    tracing::info!(user_id, kind, "Auto-rotated user secret to primary key");
+                }
+                Ok(_) => {
+                    tracing::debug!(
+                        user_id,
+                        kind,
+                        "Skipped auto-rotation because secret changed concurrently"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        user_id,
+                        kind,
+                        error = %err,
+                        "Failed to persist auto-rotated user secret"
+                    );
+                }
+            }
         }
 
         Ok(Some(decrypted.into_plaintext()))
@@ -233,51 +262,31 @@ impl UserSecretsStore {
         }
     }
 
-    /// Re-encrypts all secrets belonging to `user_id` that were sealed with a previous key.
+    /// Re-encrypts all secrets belonging to `user_id` that were sealed with a previous key,
+    /// scanning in bounded keyset batches.
     pub async fn rotate_for_user(&self, user_id: &str) -> laravel::Result<RotationReport> {
         let user_id = validate_user_id(user_id)?;
-        let rows = db::query!("SELECT id, ciphertext FROM user_secrets WHERE user_id = {user_id}")
-            .select_as::<CiphertextRow>()
-            .await?;
-
-        self.rotate_rows(rows).await
-    }
-
-    /// Re-encrypts all secrets across the `user_secrets` table that were sealed with a previous key.
-    pub async fn rotate_all(&self) -> laravel::Result<RotationReport> {
-        let rows = db::query!("SELECT id, ciphertext FROM user_secrets ORDER BY id ASC")
-            .select_as::<CiphertextRow>()
-            .await?;
-
-        self.rotate_rows(rows).await
-    }
-
-    async fn rotate_rows(&self, rows: Vec<CiphertextRow>) -> laravel::Result<RotationReport> {
         let mut report = RotationReport::default();
+        let mut last_id: i64 = 0;
 
-        for row in rows {
-            report.scanned += 1;
-            let decrypted = self
-                .secret_box
-                .decrypt_with_status(&row.ciphertext)
-                .map_err(UserSecretError::from)?;
+        loop {
+            let rows = db::query!(
+                "SELECT id, ciphertext
+                 FROM user_secrets
+                 WHERE user_id = {user_id} AND id > {last_id}
+                 ORDER BY id ASC
+                 LIMIT {ROTATION_BATCH_SIZE}"
+            )
+            .select_as::<CiphertextRow>()
+            .await?;
 
-            if decrypted.needs_reencryption {
-                let fresh = self
-                    .secret_box
-                    .encrypt(decrypted.as_str())
-                    .map_err(UserSecretError::from)?;
-                let now = laravel::now().timestamp();
-                let row_id = row.id;
-                db::query!(
-                    "UPDATE user_secrets SET ciphertext = {fresh}, updated_at = {now} WHERE id = {row_id}"
-                )
-                .update()
-                .await?;
-                report.rotated += 1;
-            } else {
-                report.already_current += 1;
+            if rows.is_empty() {
+                break;
             }
+            if let Some(last) = rows.last() {
+                last_id = last.id;
+            }
+            self.rotate_rows_into(rows, &mut report).await?;
         }
 
         if report.rotated > 0 {
@@ -289,6 +298,91 @@ impl UserSecretsStore {
         }
 
         Ok(report)
+    }
+
+    /// Re-encrypts all secrets across the `user_secrets` table that were sealed with a previous key,
+    /// scanning in bounded keyset batches.
+    pub async fn rotate_all(&self) -> laravel::Result<RotationReport> {
+        let mut report = RotationReport::default();
+        let mut last_id: i64 = 0;
+
+        loop {
+            let rows = db::query!(
+                "SELECT id, ciphertext
+                 FROM user_secrets
+                 WHERE id > {last_id}
+                 ORDER BY id ASC
+                 LIMIT {ROTATION_BATCH_SIZE}"
+            )
+            .select_as::<CiphertextRow>()
+            .await?;
+
+            if rows.is_empty() {
+                break;
+            }
+            if let Some(last) = rows.last() {
+                last_id = last.id;
+            }
+            self.rotate_rows_into(rows, &mut report).await?;
+        }
+
+        if report.rotated > 0 {
+            tracing::info!(
+                scanned = report.scanned,
+                rotated = report.rotated,
+                "Rotated encrypted user secrets to primary key"
+            );
+        }
+
+        Ok(report)
+    }
+
+    async fn rotate_rows_into(
+        &self,
+        rows: Vec<CiphertextRow>,
+        report: &mut RotationReport,
+    ) -> laravel::Result<()> {
+        for row in rows {
+            report.scanned += 1;
+            let decrypted = match self.secret_box.decrypt_with_status(&row.ciphertext) {
+                Ok(d) => d,
+                Err(err) => {
+                    tracing::warn!(
+                        row_id = row.id,
+                        error = %err,
+                        "Skipping undecryptable user secret during key rotation"
+                    );
+                    continue;
+                }
+            };
+
+            if decrypted.needs_reencryption {
+                let fresh = self
+                    .secret_box
+                    .encrypt(decrypted.as_str())
+                    .map_err(UserSecretError::from)?;
+                let now = laravel::now().timestamp();
+                let row_id = row.id;
+                let old_ciphertext = &row.ciphertext;
+                // Optimistic CAS prevents overwriting a concurrent `upsert` with stale plaintext.
+                let updated = db::query!(
+                    "UPDATE user_secrets
+                     SET ciphertext = {fresh}, updated_at = {now}
+                     WHERE id = {row_id} AND ciphertext = {old_ciphertext}"
+                )
+                .update()
+                .await?;
+                if updated > 0 {
+                    report.rotated += 1;
+                } else {
+                    report.already_current += 1;
+                }
+            } else {
+                report.already_current += 1;
+            }
+        }
+
+        Ok(())
     }
 }
 

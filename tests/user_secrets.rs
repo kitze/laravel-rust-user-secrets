@@ -303,3 +303,60 @@ async fn decrypts_and_rotates_zts_node_sealed_rows_seamlessly(
 
     Ok(())
 }
+
+#[laravel::test(app = create_explicit_key_app)]
+async fn short_secrets_omit_last4_and_rotation_skips_undecryptable_rows(
+    app: Application,
+) -> laravel::Result<()> {
+    let store = app.resolve::<UserSecretsStore>().await;
+    let now = laravel::now().timestamp();
+
+    // Short secrets (<=4 chars) must NOT leak full plaintext into `last4` summaries.
+    let summary = store.upsert("user_pin", "pin:code", "7391").await?;
+    assert_eq!(summary.last4, "");
+    let listed = store.list_summaries("user_pin", None).await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].last4, "");
+    assert_eq!(
+        store.get("user_pin", "pin:code").await?.as_deref(),
+        Some("7391")
+    );
+
+    // Oversized IV / tag segments fail Format validation cleanly without decoding.
+    let oversized_iv = format!("v1.{}.{}.AAAA", "A".repeat(1024), "B".repeat(22));
+    assert!(matches!(
+        store.secret_box().decrypt(&oversized_iv),
+        Err(SecretBoxError::Format(_))
+    ));
+
+    // Insert one undecryptable row (sealed with an unknown key) and one old-key row.
+    let unknown_box = SecretBox::new([0xEE_u8; 32]);
+    let corrupt_ct = unknown_box.encrypt("cannot-decrypt-me").unwrap();
+    let old_box = SecretBox::new(*decode_configured_key(TEST_HEX_KEY_OLD).unwrap());
+    let old_ct = old_box.encrypt("sk-legacy-rotate-9999").unwrap();
+
+    laravel::db::query!(
+        "INSERT INTO user_secrets (user_id, kind, ciphertext, last4, created_at, updated_at)
+         VALUES ('bad_user', 'k1', {corrupt_ct}, 't-me', {now}, {now})"
+    )
+    .insert()
+    .await?;
+    laravel::db::query!(
+        "INSERT INTO user_secrets (user_id, kind, ciphertext, last4, created_at, updated_at)
+         VALUES ('old_user', 'k2', {old_ct}, '9999', {now}, {now})"
+    )
+    .insert()
+    .await?;
+
+    // rotate_all skips the undecryptable row and still rotates valid legacy rows cleanly.
+    let report = store.rotate_all().await?;
+    assert_eq!(report.scanned, 3);
+    assert_eq!(report.rotated, 1);
+    assert_eq!(report.already_current, 1);
+    assert_eq!(
+        store.get("old_user", "k2").await?.as_deref(),
+        Some("sk-legacy-rotate-9999")
+    );
+
+    Ok(())
+}
