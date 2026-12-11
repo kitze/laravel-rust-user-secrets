@@ -201,7 +201,7 @@ Encrypted per\-user BYOK secret vault for Laravel for Rust: byte\-exact AES\-256
 
 # laravel-rust-user-secrets
 
-Encrypted per-user BYOK secret vault for **Laravel for Rust** (`laravel-rust >= 0.2.0`), with byte-exact envelope compatibility with Zero To Shipped (`secret-box.ts` / Better Auth).
+Encrypted per-user BYOK secret vault for **Laravel for Rust** (`laravel-rust >= 0.3.0`), with byte-exact envelope compatibility with Zero To Shipped (`secret-box.ts` / Better Auth).
 
 ## Features
 

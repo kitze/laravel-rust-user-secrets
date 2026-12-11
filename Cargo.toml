@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-user-secrets"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -17,7 +17,7 @@ base64 = "0.23"
 getrandom = "0.4"
 hex = "0.4"
 hkdf = "0.13"
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 thiserror = "2"
@@ -25,6 +25,6 @@ tracing = "0.1"
 zeroize = "1"
 
 [dev-dependencies]
-laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
