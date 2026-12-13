@@ -353,9 +353,135 @@ async fn short_secrets_omit_last4_and_rotation_skips_undecryptable_rows(
     assert_eq!(report.scanned, 3);
     assert_eq!(report.rotated, 1);
     assert_eq!(report.already_current, 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.conflicted, 0);
+    assert_eq!(
+        report.scanned,
+        report.rotated + report.already_current + report.failed + report.conflicted
+    );
     assert_eq!(
         store.get("old_user", "k2").await?.as_deref(),
         Some("sk-legacy-rotate-9999")
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create_explicit_key_app)]
+async fn list_summaries_prefix_is_case_sensitive_and_rotation_covers_nonpositive_ids(
+    app: Application,
+) -> laravel::Result<()> {
+    let store = app.resolve::<UserSecretsStore>().await;
+    let now = laravel::now().timestamp();
+
+    // Mixed-case kinds: prefix matching must be exact & case-sensitive across SQLite and Postgres.
+    store
+        .upsert("user_case", "ai-provider:openai", "sk-lower-1111")
+        .await?;
+    store
+        .upsert("user_case", "AI-PROVIDER:openai", "sk-upper-2222")
+        .await?;
+    store
+        .upsert("user_case", "Ai-Provider:mixed", "sk-mixed-3333")
+        .await?;
+
+    let lower = store
+        .list_summaries("user_case", Some("ai-provider:"))
+        .await?;
+    assert_eq!(lower.len(), 1);
+    assert_eq!(lower[0].kind, "ai-provider:openai");
+
+    let upper = store
+        .list_summaries("user_case", Some("AI-PROVIDER:"))
+        .await?;
+    assert_eq!(upper.len(), 1);
+    assert_eq!(upper[0].kind, "AI-PROVIDER:openai");
+
+    // Nonpositive IDs (-1, 0) plus positive ID (1000) sealed under old key must all rotate.
+    let old_box = SecretBox::new(*decode_configured_key(TEST_HEX_KEY_OLD).unwrap());
+    let ct_neg = old_box.encrypt("sk-neg-id-1111").unwrap();
+    let ct_zero = old_box.encrypt("sk-zero-id-2222").unwrap();
+    let ct_pos = old_box.encrypt("sk-pos-id-3333").unwrap();
+    let ct_other_neg = old_box.encrypt("sk-other-neg-4444").unwrap();
+
+    for (id, uid, kind, ct) in [
+        (-1_i64, "u_ids", "k_neg", ct_neg),
+        (0_i64, "u_ids", "k_zero", ct_zero),
+        (1000_i64, "u_ids", "k_pos", ct_pos),
+        (-5_i64, "u_other", "k_other", ct_other_neg),
+    ] {
+        laravel::db::query!(
+            "INSERT INTO user_secrets (id, user_id, kind, ciphertext, last4, created_at, updated_at)
+             VALUES ({id}, {uid}, {kind}, {ct}, '9999', {now}, {now})"
+        )
+        .insert()
+        .await?;
+    }
+
+    let user_report = store.rotate_for_user("u_ids").await?;
+    assert_eq!(user_report.scanned, 3);
+    assert_eq!(user_report.rotated, 3);
+    assert_eq!(user_report.already_current, 0);
+    assert_eq!(user_report.failed, 0);
+    assert_eq!(user_report.conflicted, 0);
+
+    // rotate_all covers u_other's negative ID (-5) too, and sees u_ids's 3 rows as already_current.
+    let all_report = store.rotate_all().await?;
+    assert_eq!(all_report.rotated, 1);
+    assert_eq!(all_report.failed, 0);
+    assert_eq!(all_report.conflicted, 0);
+    assert_eq!(
+        all_report.scanned,
+        all_report.rotated + all_report.already_current + all_report.failed + all_report.conflicted
+    );
+
+    // Verify primary-only decryption succeeds for all nonpositive-ID rows.
+    let primary_only = SecretBox::new(*decode_configured_key(TEST_HEX_KEY_PRIMARY).unwrap());
+    for (id, expected) in [
+        (-1_i64, "sk-neg-id-1111"),
+        (0_i64, "sk-zero-id-2222"),
+        (1000_i64, "sk-pos-id-3333"),
+        (-5_i64, "sk-other-neg-4444"),
+    ] {
+        let ct: String =
+            laravel::db::query!("SELECT ciphertext FROM user_secrets WHERE id = {id}")
+                .scalar()
+                .await?
+                .expect("row");
+        assert_eq!(primary_only.decrypt(&ct).expect("primary decrypt"), expected);
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = create_explicit_key_app)]
+async fn rotation_all_failed_batch_reports_exact_failure_count(
+    app: Application,
+) -> laravel::Result<()> {
+    let store = app.resolve::<UserSecretsStore>().await;
+    let now = laravel::now().timestamp();
+    let unknown_box = SecretBox::new([0xDD_u8; 32]);
+    let ct1 = unknown_box.encrypt("unreadable-secret-1").unwrap();
+    let ct2 = unknown_box.encrypt("unreadable-secret-2").unwrap();
+
+    for (kind, ct) in [("k1", ct1), ("k2", ct2)] {
+        laravel::db::query!(
+            "INSERT INTO user_secrets (user_id, kind, ciphertext, last4, created_at, updated_at)
+             VALUES ('u_all_fail', {kind}, {ct}, 'et-1', {now}, {now})"
+        )
+        .insert()
+        .await?;
+    }
+
+    let report = store.rotate_for_user("u_all_fail").await?;
+    assert_eq!(report.scanned, 2);
+    assert_eq!(report.rotated, 0);
+    assert_eq!(report.already_current, 0);
+    assert_eq!(report.failed, 2);
+    assert_eq!(report.conflicted, 0);
+    assert_eq!(
+        report.scanned,
+        report.rotated + report.already_current + report.failed + report.conflicted
     );
 
     Ok(())
